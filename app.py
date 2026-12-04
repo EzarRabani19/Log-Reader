@@ -2,391 +2,235 @@ import streamlit as st
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-import matplotlib.patches as patches
 from PIL import Image
-from scipy.ndimage import grey_opening, label, median_filter
-import io
+from scipy.ndimage import grey_opening, median_filter
+
+st.set_page_config(page_title="Well Log Curve Digitizer", layout="wide")
+st.title("Wireline Well Log Curve Digitizer (GR / DT / RHOB / NPHI)")
+st.caption("Crop tepat di dalam 1 track kurva (buang header atas & angka kedalaman), lalu hapus garis grid.")
 
 # ==========================================
-# KONFIGURASI HALAMAN
+# FUNGSI EKSTRAKSI KURVA WELL LOG
 # ==========================================
-st.set_page_config(
-    page_title="Stratigraphic Log Digitizer (log-reader)",
-    layout="wide",
-    initial_sidebar_state="expanded"
-)
-
-st.title("Stratigraphic Column & Lithology Log Digitizer")
-st.caption("Digitasi foto kolom litologi / log stratigrafi menjadi profil besar butir, segmen lapisan, dan ekspor CSV / LAS 2.0.")
-
-# ==========================================
-# SKEMA LITOLOGI & GRAIN SIZE (WENTWORTH)
-# ==========================================
-LITHO_CLASSES = [
-    {"name": "Clay / Shale", "code": 1, "min_gs": 0.0, "max_gs": 0.20, "color": "#7F8C8D", "hatch": "--"},
-    {"name": "Siltstone", "code": 2, "min_gs": 0.20, "max_gs": 0.35, "color": "#95A5A6", "hatch": ".."},
-    {"name": "Very Fine - Fine Sand", "code": 3, "min_gs": 0.35, "max_gs": 0.55, "color": "#F7DC6F", "hatch": "..."},
-    {"name": "Medium - Coarse Sand", "code": 4, "min_gs": 0.55, "max_gs": 0.78, "color": "#F1C40F", "hatch": "o."},
-    {"name": "Conglomerate / Gravel", "code": 5, "min_gs": 0.78, "max_gs": 1.01, "color": "#E67E22", "hatch": "OO"},
-]
-
-def classify_lithology(gs_val):
-    for item in LITHO_CLASSES:
-        if item["min_gs"] <= gs_val < item["max_gs"]:
-            return item
-    return LITHO_CLASSES[-1]
-
-# ==========================================
-# FUNGSI PEMROSESAN GAMBAR (MURNI SCIPY/NUMPY)
-# ==========================================
-def process_log_image(
+def digitize_well_log_track(
     img_pil,
     crop_box,
-    thresh_offset,
-    grid_len,
+    ink_thresh,
+    v_grid_len,
+    h_grid_len,
     smooth_win,
-    min_obj_ratio
+    trace_mode
 ):
-    # 1. Crop gambar sesuai koordinat ROI (left, top, right, bottom)
+    # 1. Crop tepat pada area track kurva
     cropped = img_pil.crop(crop_box).convert("RGB")
     arr = np.array(cropped, dtype=np.float32)
     h, w, _ = arr.shape
 
-    # 2. Konversi ke Grayscale & Binarisasi Adaptif
+    # 2. Grayscale & Binarisasi (Tinta hitam = 1, Background putih = 0)
     gray = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
-    base_thresh = np.percentile(gray, 35) + thresh_offset
-    binary = (gray < base_thresh).astype(np.uint8)  # 1 = tinta gelap, 0 = kertas putih
+    binary = (gray < ink_thresh).astype(np.uint8)
 
-    # 3. Hapus Garis Grid Vertikal & Horizontal (Morphological Opening)
-    if grid_len > 1:
-        v_kernel = min(int(grid_len), max(2, h - 1))
-        h_kernel = min(int(grid_len), max(2, w - 1))
-        v_lines = grey_opening(binary, size=(v_kernel, 1))
-        h_lines = grey_opening(binary, size=(1, h_kernel))
-        clean_bin = np.clip(binary - v_lines - h_lines, 0, 1)
-    else:
-        clean_bin = binary.copy()
+    # 3. Hapus garis grid vertikal & horizontal penuh tanpa menghapus kurva yang berbelok
+    # Kernel vertikal panjang hanya menyapu garis lurus tegak (grid track)
+    v_k = min(int(v_grid_len), max(2, h - 1))
+    h_k = min(int(h_grid_len), max(2, w - 1))
 
-    # 4. Isolasi Komponen Utama (Connected Components) untuk buang teks & noise
-    labeled_arr, num_features = label(clean_bin)
-    mask_kurva = np.zeros_like(clean_bin)
-    min_height = h * min_obj_ratio
+    v_lines = grey_opening(binary, size=(v_k, 1)) if v_k > 1 else np.zeros_like(binary)
+    h_lines = grey_opening(binary, size=(1, h_k)) if h_k > 1 else np.zeros_like(binary)
 
-    for region_id in range(1, num_features + 1):
-        ys, xs = np.where(labeled_arr == region_id)
-        if len(ys) > 50 and (ys.max() - ys.min()) >= min_height:
-            mask_kurva[ys, xs] = 1
+    clean_curve_mask = np.clip(binary - v_lines - h_lines, 0, 1)
 
-    # Fallback jika filter terlalu ketat sehingga mask kosong
-    if np.sum(mask_kurva) == 0:
-        mask_kurva = clean_bin
+    # Hapus 3 piksel paling kiri & kanan agar garis bingkai track tidak ikut terbaca
+    if w > 10:
+        clean_curve_mask[:, :3] = 0
+        clean_curve_mask[:, -3:] = 0
 
-    # 5. Ekstraksi Profil X Terluar (Rightmost Pixel) per Baris Y
-    x_raw = np.zeros(h, dtype=float)
-    valid_mask = np.zeros(h, dtype=bool)
-
+    # 4. Lacak posisi X kurva di setiap baris Y
+    x_raw = np.full(h, np.nan, dtype=float)
     for y in range(h):
-        dark_xs = np.where(mask_kurva[y, :] > 0)[0]
-        if len(dark_xs) > 0:
-            # Ambil persentil 98 dari piksel gelap agar outlier 1-2 piksel terabaikan
-            x_raw[y] = np.percentile(dark_xs, 98)
-            valid_mask[y] = True
+        xs = np.where(clean_curve_mask[y, :] > 0)[0]
+        if len(xs) > 0:
+            if trace_mode == "Median Piksel Gelap (Paling Stabil)":
+                x_raw[y] = np.median(xs)
+            elif trace_mode == "Tepi Kanan Kurva (Max Peak)":
+                x_raw[y] = np.percentile(xs, 90)
+            else:
+                x_raw[y] = np.percentile(xs, 10)
 
-    # Interpolasi baris yang kosong (misal terpotong garis horizontal)
-    if np.any(valid_mask):
-        y_indices = np.arange(h)
-        x_raw = np.interp(y_indices, y_indices[valid_mask], x_raw[valid_mask])
+    # Interpolasi baris yang sempat kosong (karena terpotong garis horizontal atau celah log)
+    valid = ~np.isnan(x_raw)
+    if np.any(valid):
+        y_idx = np.arange(h)
+        x_interp = np.interp(y_idx, y_idx[valid], x_raw[valid])
+    else:
+        x_interp = np.full(h, w / 2.0)
 
-    # 6. Median Filter untuk meredam lonjakan sisa grid/batas lapisan
-    k_size = max(1, int(smooth_win))
-    if k_size % 2 == 0:
-        k_size += 1
-    x_smooth = median_filter(x_raw, size=k_size)
+    # 5. Redam sisa lonjakan grid tipis dengan Median Filter
+    k_smooth = max(1, int(smooth_win))
+    if k_smooth % 2 == 0:
+        k_smooth += 1
+    x_clean = median_filter(x_interp, size=k_smooth)
 
-    return cropped, binary, mask_kurva, x_raw, x_smooth
-
-# ==========================================
-# FUNGSI SEGMENTASI BATAS LAPISAN
-# ==========================================
-def segment_beds(depths, gs_norm, sensitivity, min_bed_thick):
-    n = len(depths)
-    if n < 3:
-        return []
-
-    # Hitung gradien perubahan grain size terhadap kedalaman
-    grad = np.abs(np.gradient(gs_norm))
-    threshold_grad = np.percentile(grad, 100 - sensitivity)
-    threshold_grad = max(threshold_grad, 0.015)
-
-    # Deteksi puncak perubahan tajam sebagai kandidat batas lapisan
-    boundary_indices = [0]
-    for i in range(1, n - 1):
-        if grad[i] >= threshold_grad and grad[i] >= grad[i - 1] and grad[i] >= grad[i + 1]:
-            if abs(depths[i] - depths[boundary_indices[-1]]) >= min_bed_thick:
-                boundary_indices.append(i)
-    boundary_indices.append(n - 1)
-
-    beds = []
-    for idx in range(len(boundary_indices) - 1):
-        i_start = boundary_indices[idx]
-        i_end = boundary_indices[idx + 1]
-        if i_end <= i_start:
-            continue
-
-        top_d = round(float(depths[i_start]), 2)
-        base_d = round(float(depths[i_end]), 2)
-        thick = round(abs(base_d - top_d), 2)
-        if thick <= 0:
-            continue
-
-        seg_gs = gs_norm[i_start:i_end + 1]
-        mean_gs = float(np.mean(seg_gs))
-        gs_top = float(seg_gs[0])
-        gs_base = float(seg_gs[-1])
-
-        # Interpretasi tren suksesi vertikal (fining vs coarsening upward)
-        diff = gs_top - gs_base
-        if diff < -0.08:
-            trend = "Fining Upward"
-        elif diff > 0.08:
-            trend = "Coarsening Upward"
-        else:
-            trend = "Blocky / Aggradational"
-
-        litho = classify_lithology(mean_gs)
-        beds.append({
-            "Bed_No": len(beds) + 1,
-            "Top_Depth": top_d,
-            "Base_Depth": base_d,
-            "Thickness": thick,
-            "Lithology": litho["name"],
-            "Litho_Code": litho["code"],
-            "Mean_GrainSize_Norm": round(mean_gs, 3),
-            "Vertical_Trend": trend,
-            "Color": litho["color"],
-            "Hatch": litho["hatch"]
-        })
-
-    return pd.DataFrame(beds)
+    return cropped, clean_curve_mask, x_clean
 
 # ==========================================
 # FUNGSI EKSPOR LAS 2.0
 # ==========================================
-def generate_las_string(depths, gs_norm, litho_codes, well_name, step_val):
-    top_d = depths[0]
-    stop_d = depths[-1]
+def create_las_file(depths, values, well_name, curve_name, curve_unit, step):
     lines = [
         "~VERSION INFORMATION",
         " VERS.                  2.0 : CWLS LOG ASCII STANDARD - VERSION 2.0",
         " WRAP.                   NO : ONE LINE PER DEPTH STEP",
         "~WELL INFORMATION",
-        f" STRT.M        {top_d:10.4f} : START DEPTH",
-        f" STOP.M        {stop_d:10.4f} : STOP DEPTH",
-        f" STEP.M        {step_val:10.4f} : STEP",
+        f" STRT.M        {depths[0]:10.4f} : START DEPTH",
+        f" STOP.M        {depths[-1]:10.4f} : STOP DEPTH",
+        f" STEP.M        {step:10.4f} : STEP",
         " NULL.           -999.2500 : NULL VALUE",
-        f" WELL.         {well_name:<12} : WELL / SECTION NAME",
+        f" WELL.         {well_name:<12} : WELL NAME",
         "~CURVE INFORMATION",
         " DEPT.M                     : DEPTH",
-        " GSIZE.UNIT                 : NORMALIZED GRAIN SIZE (0=CLAY, 1=GRAVEL)",
-        " LITHO.CODE                 : LITHOLOGY CODE (1=CLAY, 2=SILT, 3=F-SAND, 4=C-SAND, 5=GRAVEL)",
+        f" {curve_name:<10}.{curve_unit:<15} : DIGITIZED CURVE",
         "~ASCII LOG DATA"
     ]
-    for d, g, c in zip(depths, gs_norm, litho_codes):
-        lines.append(f" {d:10.4f} {g:10.4f} {int(c):10d}")
+    for d, v in zip(depths, values):
+        lines.append(f" {d:10.4f} {v:10.4f}")
     return "\n".join(lines)
 
 # ==========================================
-# SIDEBAR: INPUT & PARAMETER KALIBRASI
+# SIDEBAR PARAMETER
 # ==========================================
 with st.sidebar:
-    st.header("1. Upload Gambar Log")
-    uploaded_file = st.file_uploader("Upload foto/scan log stratigrafi (PNG/JPG)", type=["png", "jpg", "jpeg"])
+    st.header("1. Upload Gambar Well Log")
+    uploaded_file = st.file_uploader("Upload gambar log (PNG/JPG)", type=["png", "jpg", "jpeg"])
 
-    st.header("2. Kalibrasi Kedalaman")
-    well_name = st.text_input("Nama Sumur / Lintasan", value="OUTCROP-01")
-    top_depth = st.number_input("Kedalaman Atas (Top Depth, m)", value=0.0, step=0.5)
-    base_depth = st.number_input("Kedalaman Bawah (Base Depth, m)", value=20.0, step=0.5)
-    sample_step = st.number_input("Interval Sampling (m)", value=0.05, min_value=0.01, max_value=1.0, step=0.01)
+    st.header("2. Kalibrasi Skala Kurva & Kedalaman")
+    well_name = st.text_input("Nama Sumur", value="WELL-01")
+    curve_name = st.text_input("Nama Kurva (misal: GR, DT, RHOB)", value="GR")
+    curve_unit = st.text_input("Satuan (misal: API, us/ft, g/cm3)", value="API")
 
-    st.header("3. Filter Pembersih Grid & Teks")
-    thresh_offset = st.slider("Threshold Kontras Tinta", -60, 60, 0, help="Geser ke kanan jika garis kurva terputus; ke kiri jika background kotor.")
-    grid_len = st.slider("Panjang Filter Hapus Grid (px)", 0, 120, 45, help="Menghapus garis kotak grid vertikal & horizontal tipis.")
-    min_obj_ratio = st.slider("Filter Tinggi Objek Utama", 0.02, 0.50, 0.12, step=0.02, help="Membuang teks/huruf kecil di luar kurva utama.")
-    smooth_win = st.slider("Smoothing Lonjakan Kurva (px)", 1, 35, 9, step=2, help="Meredam lonjakan tajam akibat batas lapisan.")
+    col_s1, col_s2 = st.columns(2)
+    with col_s1:
+        scale_left = st.number_input("Skala Kiri Track", value=0.0, step=10.0)
+        top_depth = st.number_input("Top Depth (m)", value=1500.0, step=10.0)
+    with col_s2:
+        scale_right = st.number_input("Skala Kanan Track", value=150.0, step=10.0)
+        base_depth = st.number_input("Base Depth (m)", value=1600.0, step=10.0)
 
-    st.header("4. Segmentasi Lapisan")
-    bed_sensitivity = st.slider("Sensitivitas Batas Lapisan (%)", 2, 30, 10)
-    min_bed_thick = st.number_input("Tebal Lapisan Minimum (m)", value=0.25, min_value=0.05, step=0.05)
+    sample_step = st.number_input("Step Kedalaman (m)", value=0.1524, min_value=0.01, step=0.05, format="%.4f")
+
+    st.header("3. Pembersih Grid & Pelacak Kurva")
+    ink_thresh = st.slider("Threshold Gelap Tinta (0-255)", 30, 230, 145, help="Turunkan jika garis grid abu-abu ikut terbaca; naikkan jika garis kurva terputus.")
+    v_grid_len = st.slider("Hapus Garis Grid Vertikal (px)", 5, 200, 65, help="Panjang garis tegak lurus yang dianggap grid.")
+    h_grid_len = st.slider("Hapus Garis Grid Horizontal (px)", 5, 150, 35, help="Panjang garis mendatar yang dianggap grid.")
+    smooth_win = st.slider("Smoothing Kurva (px)", 1, 21, 5, step=2)
+    trace_mode = st.selectbox(
+        "Mode Pelacakan Piksel Kurva",
+        [
+            "Median Piksel Gelap (Paling Stabil)",
+            "Tepi Kanan Kurva (Max Peak)",
+            "Tepi Kiri Kurva (Min Peak)"
+        ]
+    )
 
 # ==========================================
-# LOGIKA UTAMA APLIKASI
+# MAIN INTERFACE
 # ==========================================
 if uploaded_file is not None:
     img_pil = Image.open(uploaded_file)
     img_w, img_h = img_pil.size
 
-    st.subheader("Area Pemotongan (Cropping ROI) & Kalibrasi Skala Butir")
-    col_c1, col_c2, col_c3, col_c4 = st.columns(4)
-    with col_c1:
-        x_min_pct = st.slider("Batas Kiri Kolom (Clay / Base, %)", 0, 95, 10)
-    with col_c2:
-        x_max_pct = st.slider("Batas Kanan Maks (Gravel, %)", 5, 100, 90)
-    with col_c3:
-        y_min_pct = st.slider("Batas Atas Log (Top, %)", 0, 95, 5)
-    with col_c4:
-        y_max_pct = st.slider("Batas Bawah Log (Base, %)", 5, 100, 95)
+    st.subheader("Langkah 1: Crop Tepat di Dalam 1 Track (Potong Header Atas & Track Sebelah)")
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        x_left_pct = st.slider("Batas Kiri Track (%)", 0.0, 98.0, 12.0, step=0.5)
+    with c2:
+        x_right_pct = st.slider("Batas Kanan Track (%)", 2.0, 100.0, 38.0, step=0.5)
+    with c3:
+        y_top_pct = st.slider("Batas Atas (Di Bawah Header, %)", 0.0, 98.0, 8.0, step=0.5)
+    with c4:
+        y_bot_pct = st.slider("Batas Bawah Log (%)", 2.0, 100.0, 98.0, step=0.5)
 
-    # Validasi koordinat crop
-    left_px = int(img_w * min(x_min_pct, x_max_pct - 2) / 100.0)
-    right_px = int(img_w * max(x_max_pct, x_min_pct + 2) / 100.0)
-    top_px = int(img_h * min(y_min_pct, y_max_pct - 2) / 100.0)
-    bottom_px = int(img_h * max(y_max_pct, y_min_pct + 2) / 100.0)
+    left_px = int(img_w * min(x_left_pct, x_right_pct - 1.0) / 100.0)
+    right_px = int(img_w * max(x_right_pct, x_left_pct + 1.0) / 100.0)
+    top_px = int(img_h * min(y_top_pct, y_bot_pct - 1.0) / 100.0)
+    bot_px = int(img_h * max(y_bot_pct, y_top_pct + 1.0) / 100.0)
 
-    crop_box = (left_px, top_px, right_px, bottom_px)
-
-    # Jalankan image processing bersih
-    cropped_img, binary_img, mask_kurva, x_raw, x_smooth = process_log_image(
+    cropped_img, clean_mask, x_clean = digitize_well_log_track(
         img_pil=img_pil,
-        crop_box=crop_box,
-        thresh_offset=thresh_offset,
-        grid_len=grid_len,
+        crop_box=(left_px, top_px, right_px, bot_px),
+        ink_thresh=ink_thresh,
+        v_grid_len=v_grid_len,
+        h_grid_len=h_grid_len,
         smooth_win=smooth_win,
-        min_obj_ratio=min_obj_ratio
+        trace_mode=trace_mode
     )
 
-    crop_h, crop_w = mask_kurva.shape
+    crop_h, crop_w = clean_mask.shape
 
-    # Normalisasi profil X ke skala Grain Size (0.0 - 1.0)
-    x_baseline = np.percentile(x_smooth, 2)
-    x_peak = max(np.percentile(x_smooth, 99), x_baseline + 5.0)
-    gs_pixel_norm = np.clip((x_smooth - x_baseline) / (x_peak - x_baseline), 0.0, 1.0)
+    # Konversi koordinat piksel X ke nilai skala log (misal 0 - 150 API)
+    x_norm = np.clip(x_clean / max(1.0, float(crop_w - 1)), 0.0, 1.0)
+    curve_values_px = scale_left + x_norm * (scale_right - scale_left)
 
-    # Resampling ke grid kedalaman tetap (Depth Grid)
+    # Resampling ke interval kedalaman
     pixel_depths = np.linspace(top_depth, base_depth, crop_h)
-    if base_depth >= top_depth:
-        target_depths = np.arange(top_depth, base_depth + sample_step * 0.5, sample_step)
-        gs_resampled = np.interp(target_depths, pixel_depths, gs_pixel_norm)
-    else:
-        target_depths = np.arange(top_depth, base_depth - sample_step * 0.5, -sample_step)
-        gs_resampled = np.interp(target_depths[::-1], pixel_depths[::-1], gs_pixel_norm[::-1])[::-1]
-
-    # Segmentasi lapisan otomatis
-    df_beds = segment_beds(target_depths, gs_resampled, bed_sensitivity, min_bed_thick)
-
-    # Mapping kode litologi per kedalaman
-    litho_codes = np.array([classify_lithology(g)["code"] for g in gs_resampled])
+    target_depths = np.arange(top_depth, base_depth + sample_step * 0.5, sample_step)
+    resampled_values = np.interp(target_depths, pixel_depths, curve_values_px)
 
     # ==========================================
-    # VISUALISASI 4 PANEL (DIAGNOSTIK & HASIL)
+    # VISUALISASI 3 PANEL VERIFIKASI
     # ==========================================
-    st.subheader("Perbandingan Hasil Pembacaan & Rekonstruksi Kolom")
-    fig, axes = plt.subplots(
-        1, 4,
-        figsize=(14, 8),
-        gridspec_kw={"width_ratios": [1.2, 1.2, 1.3, 1.5]}
-    )
+    st.subheader("Langkah 2: Verifikasi Hasil Pembacaan Kurva")
+    fig, axes = plt.subplots(1, 3, figsize=(13, 8))
 
-    # Panel 1: Gambar Crop Asli + Overlay Kurva Terbaca
+    # Panel 1: Gambar Crop + Garis Merah Hasil Digitasi
     axes[0].imshow(cropped_img, aspect="auto")
-    axes[0].plot(x_smooth, np.arange(crop_h), color="red", linewidth=1.8, label="Kurva Terbaca")
-    axes[0].set_title("1. Crop Asli & Overlay", fontsize=10, fontweight="bold")
+    axes[0].plot(x_clean, np.arange(crop_h), color="red", linewidth=1.4, label="Hasil Baca")
+    axes[0].set_title("1. Overlay pada Gambar Asli", fontweight="bold", fontsize=10)
     axes[0].set_xlabel("Piksel X")
     axes[0].set_ylabel("Piksel Y")
     axes[0].legend(loc="lower right", fontsize=8)
 
-    # Panel 2: Mask Bersih (Setelah Hapus Grid & Teks)
-    axes[1].imshow(mask_kurva, cmap="gray", aspect="auto")
-    axes[1].plot(x_smooth, np.arange(crop_h), color="cyan", linewidth=1.5)
-    axes[1].set_title("2. Mask Bersih (Tanpa Grid/Teks)", fontsize=10, fontweight="bold")
+    # Panel 2: Mask Kurva Setelah Grid Dihapus
+    axes[1].imshow(clean_mask, cmap="gray", aspect="auto")
+    axes[1].set_title("2. Isolasi Kurva (Tanpa Grid)", fontweight="bold", fontsize=10)
     axes[1].set_xlabel("Piksel X")
     axes[1].set_yticks([])
 
-    # Panel 3: Kurva Grain Size Digital
-    axes[2].plot(gs_resampled, target_depths, color="#1F618D", linewidth=1.8)
-    axes[2].fill_betweenx(target_depths, 0, gs_resampled, color="#AED6F1", alpha=0.45)
-    axes[2].set_ylim(max(top_depth, base_depth), min(top_depth, base_depth))
-    axes[2].set_xlim(0, 1.05)
-    axes[2].set_xticks([0.1, 0.28, 0.45, 0.66, 0.9])
-    axes[2].set_xticklabels(["Cl", "Sl", "fS", "cS", "Gr"], fontsize=8)
+    # Panel 3: Kurva Digital Terskala
+    axes[2].plot(resampled_values, target_depths, color="#1B4F72", linewidth=1.3)
+    axes[2].set_ylim(base_depth, top_depth)
+    axes[2].set_xlim(min(scale_left, scale_right), max(scale_left, scale_right))
     axes[2].grid(True, linestyle="--", alpha=0.5)
-    axes[2].set_title("3. Kurva Besar Butir", fontsize=10, fontweight="bold")
-    axes[2].set_ylabel("Kedalaman (m)")
-
-    # Panel 4: Rekonstruksi Kolom Stratigrafi Digital
-    ax_col = axes[3]
-    if not df_beds.empty:
-        for _, row in df_beds.iterrows():
-            y_top = min(row["Top_Depth"], row["Base_Depth"])
-            height_bed = abs(row["Base_Depth"] - row["Top_Depth"])
-            width_bed = max(0.15, row["Mean_GrainSize_Norm"])
-
-            rect = patches.Rectangle(
-                (0, y_top),
-                width_bed,
-                height_bed,
-                linewidth=0.8,
-                edgecolor="black",
-                facecolor=row["Color"],
-                hatch=row["Hatch"]
-            )
-            ax_col.add_patch(rect)
-
-    ax_col.set_ylim(max(top_depth, base_depth), min(top_depth, base_depth))
-    ax_col.set_xlim(0, 1.05)
-    ax_col.set_xticks([0.1, 0.28, 0.45, 0.66, 0.9])
-    ax_col.set_xticklabels(["Cl", "Sl", "fS", "cS", "Gr"], fontsize=8)
-    ax_col.set_title("4. Kolom Litologi Digital", fontsize=10, fontweight="bold")
-    ax_col.grid(True, axis="y", linestyle=":", alpha=0.5)
+    axes[2].set_title(f"3. Kurva Digital {curve_name} ({curve_unit})", fontweight="bold", fontsize=10)
+    axes[2].set_xlabel(f"{curve_name} ({curve_unit})")
+    axes[2].set_ylabel("Depth (m)")
 
     plt.tight_layout()
     st.pyplot(fig)
 
     # ==========================================
-    # TABEL LAPISAN & EKSPOR DATA
+    # TABEL & DOWNLOAD
     # ==========================================
-    st.subheader("Tabel Interpretasi Lapisan (Editable)")
-    if not df_beds.empty:
-        display_cols = ["Bed_No", "Top_Depth", "Base_Depth", "Thickness", "Lithology", "Mean_GrainSize_Norm", "Vertical_Trend"]
-        edited_df = st.data_editor(df_beds[display_cols], use_container_width=True, num_rows="dynamic")
+    df_out = pd.DataFrame({
+        "DEPTH": np.round(target_depths, 4),
+        curve_name: np.round(resampled_values, 4)
+    })
 
-        col_dl1, col_dl2, col_dl3 = st.columns(3)
-
-        # Ekspor 1: Tabel Lapisan CSV
-        csv_beds = edited_df.to_csv(index=False).encode("utf-8")
-        with col_dl1:
-            st.download_button(
-                label="Download Tabel Lapisan (.CSV)",
-                data=csv_beds,
-                file_name=f"{well_name}_bed_interpretation.csv",
-                mime="text/csv"
-            )
-
-        # Ekspor 2: Kurva Kontinu CSV
-        df_curve = pd.DataFrame({
-            "Depth_m": np.round(target_depths, 4),
-            "Normalized_GrainSize": np.round(gs_resampled, 4),
-            "Litho_Code": litho_codes
-        })
-        csv_curve = df_curve.to_csv(index=False).encode("utf-8")
-        with col_dl2:
-            st.download_button(
-                label="Download Log Kontinu (.CSV)",
-                data=csv_curve,
-                file_name=f"{well_name}_continuous_log.csv",
-                mime="text/csv"
-            )
-
-        # Ekspor 3: LAS 2.0
-        las_content = generate_las_string(target_depths, gs_resampled, litho_codes, well_name, sample_step)
-        with col_dl3:
-            st.download_button(
-                label="Download Log Standar (.LAS 2.0)",
-                data=las_content.encode("utf-8"),
-                file_name=f"{well_name}.las",
-                mime="text/plain"
-            )
-    else:
-        st.warning("Tidak ada segmen lapisan yang terdeteksi. Coba turunkan 'Tebal Lapisan Minimum' atau naikkan 'Sensitivitas Batas Lapisan'.")
-
+    col_d1, col_d2 = st.columns(2)
+    with col_d1:
+        st.download_button(
+            label=f"Download {curve_name} (.CSV)",
+            data=df_out.to_csv(index=False).encode("utf-8"),
+            file_name=f"{well_name}_{curve_name}.csv",
+            mime="text/csv"
+        )
+    with col_d2:
+        las_str = create_las_file(target_depths, resampled_values, well_name, curve_name, curve_unit, sample_step)
+        st.download_button(
+            label=f"Download {curve_name} (.LAS 2.0)",
+            data=las_str.encode("utf-8"),
+            file_name=f"{well_name}_{curve_name}.las",
+            mime="text/plain"
+        )
 else:
-    st.info("Silakan upload gambar/foto log stratigrafi di sidebar sebelah kiri untuk memulai digitasi.")
+    st.info("Upload gambar wireline well log di sidebar kiri untuk mulai mendigitasi kurva.")
