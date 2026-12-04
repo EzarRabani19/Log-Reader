@@ -1,6 +1,6 @@
 streamlit
 numpy
 pandas
-Pillow
+scipy
 matplotlib
-streamlit-drawable-canvas
+pillow
